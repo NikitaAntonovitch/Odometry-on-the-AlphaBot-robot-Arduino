@@ -1,0 +1,31 @@
+# verify_g_countdown.log — g command: countdown start replaces y-confirmation (2026-11-09)
+
+Scope: ONLY case 'g' block rewritten. y-confirmation removed entirely.
+PID / state machine / EEPROM / calibration untouched (full-file diff vs
+s6_defaults_check.ino = 8 hunks: 4 = defaults bake (lines 80,90,92,93),
+4 = the g-block rewrite lines 569-597; all 31 command cases intact).
+
+NEW g BEHAVIOUR:
+  1. print "STARTING IN 3 s - put robot on line, send s to cancel"
+  2. motorsStop() + driving=false + dryRun=true -> countdown hold is safe:
+     tickController still runs, applyCorrection()/applySearchMovement() see
+     !driving||dryRun and hold motors
+  3. 3000 ms millis() window (no delay()), CR/LF/space ignored,
+     's' during window -> motorsStop() + "CANCELLED", stay stopped
+  4. window expires -> driving=true, dryRun=false, pidReset(), DRIVING line, return
+  5. 's' command itself unchanged (case 's' untouched)
+
+COMPILE (arduino-cli arduino:avr:uno --warnings more):
+  errors 0, warnings 0
+  Sketch uses 16576 bytes (51%) of program storage space. Maximum is 32256 bytes.
+  Global variables use 1518 bytes (74%) of dynamic memory, leaving 530 bytes for local variables. Maximum is 2048 bytes.
+  (RAM identical 1518 B/74% vs previous builds; flash +12 B vs y-confirm version)
+
+OTHER COMMANDS: all 31 cases present and unmodified
+  r c p d/d<val> s k i b l m t R D z w S Q F a T n x C W E L X h
+DRIVING-block note: after 'g' completes, W/E/C are REFUSED while driving
+(pre-existing guard line 719 "REFUSED - send s first") - unchanged.
+
+[HARDWARE-PENDING] countdown timing + cancel path verified by desk-check only.
+School docs impact: next_session_plan.md step 7 says "send g y" -> now just "g",
+wait for DRIVING line (3 s), or "s" to cancel.

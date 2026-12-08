@@ -1,0 +1,10 @@
+--- a/lab2_stage6_trsensors/lab2_stage6_trsensors.ino
++++ b/lab2_stage6_trsensors/lab2_stage6_trsensors.ino
+@@ -1232,7 +1232,6 @@
+ 
+ 
+ static const unsigned long PRINT_PERIOD_MS = 200;
+-static unsigned long lastPrint = 0;
+ // fixed-period non-blocking loop, LAB1 pattern: lastTick += period keeps the
+ // cadence drift-free even if a tick overruns
+ void loop() {

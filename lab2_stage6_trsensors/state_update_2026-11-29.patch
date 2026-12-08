@@ -1,0 +1,13 @@
+--- a/lab2_stage6_trsensors/STATE.md
++++ b/lab2_stage6_trsensors/STATE.md
+@@ -126,7 +126,9 @@
+ -o _hostcheck/s6_libtest/bringup_test.exe && _hostcheck/s6_libtest/bringup_test.exe`
+ Full-sketch regression sketch_sim_test.cpp: 93/93 PASS (4 stale expectations updated
+ to the 25.11 calib-fix / 27.11 debounce semantics). Track sim (base=120, thr=3,
+-hold=200): no SEARCH entry, max |e|=740, completes straight+curve+slalom+crossing.
++hold=200): no SEARCH entry, max |e|=740, completes straight+curve+slalom+crossing.
++Re-verified clean 2026-11-29 (evening): T1-T6 45/45 + regression 93/93 re-executed
++from source; track sim 5/5 assertions, artifacts home_prep/repro_after2.csv/.png.
+ 
+ 1. [SIM-PASS T1 + T3 + T3a] Steering sign and search direction: e>0 -> L slower
+    (turns right toward line, pins L=0/R=205 at full correction); lost with left

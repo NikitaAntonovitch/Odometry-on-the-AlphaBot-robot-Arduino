@@ -1,0 +1,13 @@
+--- a/lab2_stage6_trsensors/lab2_stage6_trsensors.ino
++++ b/lab2_stage6_trsensors/lab2_stage6_trsensors.ino
+@@ -32,8 +32,8 @@
+ #include <EEPROM.h>
+ 
+ 
+-static const int CROSSING_THRESHOLD = 2;
+-static const unsigned long CROSSING_HOLD_MS = 400;
++static const int CROSSING_THRESHOLD = 3;
++static const unsigned long CROSSING_HOLD_MS = 200;
+ 
+ /* ===== EEPROM calibration persistence =====
+    Layout v5 (2026-11-22: library refactor - lineDarkFlag byte now stores

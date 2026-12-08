@@ -1,0 +1,48 @@
+# verify_bug1_fix.log — Bug 1 state machine + T0 guard applied (2026-11-13)
+
+## Fix content (lab2_stage6_track.ino)
+
+1. SEARCHING branch restructured per fix prompt invariant:
+   "line-return check is unconditional; searchEnabled gates only motion".
+   OLD (buggy): if(!searchEnabled){motorsStop();return;} BEFORE the !lineLost check
+   -> with search disabled, state could never leave SEARCHING (stuck 45 min at school).
+   NEW: !lineLost(e) counted FIRST (unconditionally); foundReadingsNeeded reached ->
+   ->FOLLOW regardless of searchEnabled. Disabled+lost / disabled+insufficient-count
+   paths: motorsStop + once-only "SEARCH DISABLED - stopped", no motion.
+2. T0 guard: SEARCH_TIMEOUT_DEFAULT_MS=3000 const (line ~78);
+   SEARCHING timeout check uses effectiveTimeout (0 -> default);
+   case 'T' refuses T0 and restores the default with a printed note.
+
+## SELF-CAUGHT PATCH FLAW (worth remembering)
+
+First patch attempt placed the disabled early-return INSIDE the good-line path
+BEFORE the counting -> host test T1 failed -> same stuck-state bug, just moved.
+The test harness caught it before any hardware contact. Final structure counts
+first, gates motion only. The bug1 harness replicates the branch VERBATIM so
+this guard stays meaningful for future edits.
+
+## COMPILE (arduino-cli arduino:avr:uno --warnings more)
+
+  errors 0, warnings 0
+  Sketch uses 16960 bytes (52%) of program storage space. Maximum is 32256 bytes.
+  Global variables use 1517 bytes (74%) of dynamic memory, leaving 531 bytes for local variables. Maximum is 2048 bytes.
+  (pre-fix: 16792 B; +168 B = restructured branch + T handler guard; RAM unchanged 1517 B / 74%)
+
+## HOST TESTS (home_prep/bug1_state_machine_test.cpp, g++ -std=c++17 -Wall, [SIM])
+
+  TEST T1  disabled, 2 good ticks -> still SEARCHING (count=2)          : PASS
+  TEST T1b disabled, 3rd good tick -> exits to FOLLOWING, no motion     : PASS
+  TEST T2  disabled + lost -> stopped, stays SEARCHING                  : PASS
+  TEST T2b disabled message printed ONCE                                : PASS
+  TEST T3  enabled, 2 lost + 1 good -> still SEARCHING                  : PASS
+  TEST T3b enabled, 3 consecutive good -> FOLLOWING                     : PASS
+  TEST T4  timeout -> stopped after ~3000 ms                            : PASS
+  TEST T4b no spin after timeout, msg once                              : PASS
+  TEST T5  T0 -> falls back to 3000 ms (still searching)                : PASS
+  SUMMARY: 0 failures
+
+## HARDWARE-PENDING (bench procedure from fix_prompt steps 1-6)
+
+  W calibrate -> S S (search off) -> F force search -> place line back:
+  must ->FOLLOW within 3 ticks (~60 ms). T0: must print refusal + restore 3000.
+  NEVER hardware-verified this session.

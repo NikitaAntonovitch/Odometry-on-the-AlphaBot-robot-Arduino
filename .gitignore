@@ -1,0 +1,8 @@
+# build artifacts
+*.exe
+*.o
+*.obj
+*.d
+build_cli/
+__pycache__/
+_hvtmp/

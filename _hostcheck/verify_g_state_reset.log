@@ -1,0 +1,31 @@
+# verify_g_state_reset.log — g start resets the state machine (2026-11-09)
+
+Edit: ONLY the case 'g' success path, 8 lines added right before driving = true:
+  state = FOLLOWING
+  searchStartTime = millis()   (fresh search timer)
+  searchFoundCount = 0         (found-line counter)
+  searchTimedOut = false
+  crossingUntilMs = 0          (stale crossing hold)
+  blinkState = false + PIN_LED LOW (LED consistency)
+  (pidReset() already called in the g block - per task, kept there)
+Rationale: 'g' after a SEARCH TIMEOUT stop previously resumed with state=SEARCHING
++ searchTimedOut=true -> tick loop instantly re-stopped ("SEARCH TIMEOUT - stopped")
+and the robot could never start. Now 'g' always begins in FOLLOWING with a fresh
+search window if the line is lost on tick 1.
+Variables used are the sketch's real names (lines 70, 74-75, 84-86, 110).
+PID / calibration / EEPROM / other commands untouched: full-file diff vs
+s6_defaults_check copy still = 10 hunks (4 defaults, 4 g-block incl. this edit,
+banner, comment).
+
+COMPILE (arduino-cli arduino:avr:uno --warnings more):
+  errors 0, warnings 0
+  Sketch uses 16792 bytes (52%) of program storage space. Maximum is 32256 bytes.
+  Global variables use 1517 bytes (74%) of dynamic memory, leaving 531 bytes for local variables. Maximum is 2048 bytes.
+  (flash +68 B vs previous; RAM identical 1517 B / 74%)
+
+'s' STOP RE-VERIFIED (case 's' lines 608-615, unmodified):
+  driving=false; dryRun=true; motorsStop(); PIN_LED LOW; blinkState=false; STOPPED
+  -> motors held (applyCorrection guard !driving||dryRun), countdown cancel path
+  in 'g' also unchanged. 's' works before, during (cancel) and after driving.
+
+[HARDWARE-PENDING] g-after-timeout-start scenario desk-checked only.

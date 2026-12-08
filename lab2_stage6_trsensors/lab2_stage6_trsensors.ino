@@ -20,7 +20,7 @@
 //            bench polarity MEASUREMENT (dark line -> 0), bench override 'w'
 //   Stage 3: motor layer (LAB1 map + SIGN flip), clip-only applyCorrection, dead-man g
 //   Stage 4: hand-written PID + iLimit clamp, trace buffer (packed rows, F() strings)
-//   Stage 5: FOLLOWING<->SEARCHING state machine, spin search, timeout stop
+//   Stage 5: FOLLOWING<->SEARCHING state machine, ARC search, timeout stop
 //   Stage 6: crossing detect + hold-last-correction override, 'C' config, 'W' warmup
 //
 // deviations from the kickoff placeholders (floor-verified, all stages):
@@ -30,6 +30,10 @@
 
 #include <TRSensors.h>
 #include <EEPROM.h>
+
+
+static const int CROSSING_THRESHOLD = 3;
+static const unsigned long CROSSING_HOLD_MS = 200;
 
 /* ===== EEPROM calibration persistence =====
    Layout v5 (2026-11-22: library refactor - lineDarkFlag byte now stores
@@ -93,7 +97,7 @@ static unsigned char whiteLine = WHITE_LINE_DEFAULT;
 
 static const int PWM_MAX = 255;                   // Stage 3
 static const int PWM_MIN = 85;                    // LAB1 dead band 75 + margin
-static const unsigned long LOOP_PERIOD_MS = 20;   // 50 Hz; period absorbed into ki/kd
+static const unsigned long LOOP_PERIOD_MS = 10;   // 100 Hz, reference match; period absorbed into ki/kd
 
 // ===== Stage 6: crossing handling =====
 // A crossing stripe puts the line under several widely separated sensors at
@@ -102,41 +106,50 @@ static const unsigned long LOOP_PERIOD_MS = 20;   // 50 Hz; period absorbed into
 // sensors "on line" among the corrected values readLine() leaves in
 // sensorValues[] (same values the old corrected array held: 1000-v for our
 // dark line; ON_LINE_CAL_MIN = 300 matches the library's own on-line test).
-static bool crossingHandling = true;               // toggle with 'x'
-static const int CROSSING_THRESHOLD = 3;           // sensors "on line" at once to flag a crossing
+  static bool crossingHandling = true;               // toggle with 'x'
+//  static const int CROSSING_THRESHOLD = 3;           // sensors "on line" at once to flag a crossing
                                                    // (if the on-site test disagrees: 2 or 4 = recompile)
-static unsigned long crossingUntilMs = 0;          // hold window end, 0 = idle
-static const unsigned long CROSSING_HOLD_MS = 200; // hold the last good correction this long
+ static unsigned long crossingUntilMs = 0;          // hold window end, 0 = idle
+// static const unsigned long CROSSING_HOLD_MS = 200; // hold the last good correction this long
 
 // ===== Stage 5: state machine =====
 enum State { FOLLOWING, SEARCHING };
 static State state = FOLLOWING;
 
-static int  searchSpinSpeed   = 120;
+static int  searchSpinSpeed   = 120;    // legacy 'a' knob, unused by the arc search now
 static unsigned long searchTimeoutMs = 3000;
 static const unsigned long SEARCH_TIMEOUT_DEFAULT_MS = 3000;   // Bug 1 fix: T0 falls back to this
-static unsigned int  foundReadingsNeeded = 3;
+static unsigned int  foundReadingsNeeded = 1;    // BUG 9: single in-range reading ends the search
+                                                 // (reference behaviour; pidReset on return
+                                                 // clears the controller state anyway)
 static bool searchEnabled = true;       // search only runs if true - safety
 static bool forceSearch = false;        // set by 'F', acts for ONE tick
 
 static int8_t lastSeenSide = 0;
 static unsigned long searchStartTime = 0;
 static unsigned int  searchFoundCount = 0;
+static uint8_t lostRun = 0;             // consecutive lost ticks in FOLLOWING (27.11 debounce)
+static const uint8_t SEARCH_LOST_DEBOUNCE = 5;   // BUG 8: 5 lost ticks (50 ms @ 100 Hz) before
+                                                 // search starts - single-sensor edge flicker
+                                                 // (1-2 ticks, bench 27.11) must not trigger
 static bool searchTimedOut = false;
 static bool searchDisabledMsgDone = false;
 
 // ===== Stage 4: tunables + controller state =====
-static float kp = 0.25f;
+static float kp = 0.05f;   // BUG 5: was 0.25 - saturated the correction at |e|=360
+                           // (18% of the +-2000 range) and oscillated violently.
+                           // Reference runs 0.045; 0.05 leaves headroom for tuning.
 static float ki = 0.0f;
-static float kd = 0.05f;   // unit: PWM per (error-count per SECOND) - D is per-second
-                           // since 21.11. Old per-tick kd=0.3 -> 15 PWM per count at
-                           // dt=20 ms, so 20-50 count residuals gave hundreds of PWM
-                           // and saturated the output. PLACEHOLDER - NEEDS TUNING ON
-                           // HARDWARE (start 0.02-0.1, raise until zigzag damps).
-static int   baseSpeed = 50; //90
+static float kd = 0.002f;  // BUG 5: per-second units. 0.002 * PID_DT_SCALE(100 @ 10 ms)
+                           // = 0.2 PWM per count of filtered-error change per tick -
+                           // equivalent to the reference's ~0.1-per-tick KD. The old
+                           // 0.05 * 50 = 2.5/tick was 25x too hot.
+static int   baseSpeed = 120;   // BUG 6: was 90; with kp=0.05 the +-base clamp only
+                                // saturates at |e|>2400 (never in normal following)
 static float iLimit = 1000.0f;
-static bool  driving = false;
-static bool  dryRun   = true;
+static bool  driving = true;    // BUG 1: motors ENABLED on power-up (reference match);
+                                // 'g'/'s' stay available for optional manual control
+static bool  dryRun   = false;  // BUG 1: was true - robot sat dead until 'g'
 static bool  trace   = false;
 static bool  record  = false;
 
@@ -148,8 +161,8 @@ static float integral = 0.0f;
 // one wheel reversed and the robot spun even at kp=0.
 static float filteredError     = 0.0f;
 static float prevFilteredError = 0.0f;
-static const float PID_D_FILTER_ALPHA = 0.25f;   // tau = dt*(1-a)/a = 60 ms
-static const float PID_DT_SCALE = 1000.0f / (float)LOOP_PERIOD_MS;  // 50 = 1/0.02 s
+static const float PID_D_FILTER_ALPHA = 0.25f;   // tau = dt*(1-a)/a = 30 ms @ 10 ms tick
+static const float PID_DT_SCALE = 1000.0f / (float)LOOP_PERIOD_MS;  // 100 @ 10 ms = 1/0.01 s
 static bool filterSeeded = false; // false after reset: first tick seeds the filter
                                   // with the raw error and outputs NO D (no cold kick)
 static unsigned long prevTickMs = 0;
@@ -166,9 +179,16 @@ static unsigned long lastTick = 0;      // fixed-period loop cadence bookkeeping
 static const uint8_t PIN_ENA = 5,  PIN_IN1 = A0, PIN_IN2 = A1;   // left pwm + dir
 static const uint8_t PIN_ENB = 6,  PIN_IN3 = A2, PIN_IN4 = A3;   // right pwm + dir
 static const uint8_t PIN_LED = 8;                                // search=on, crossing=blink
-static int8_t SIGN_L = -1;   // floor-verified 14.10 on the OLD robot - WRONG on the
-static int8_t SIGN_R = -1;   // current unit (both-wheels-fwd = rotation). Runtime
-                             // flip: 'j' left / 'J' right; save with 'E'; verify with 'M'
+static int8_t SIGN_L = 1;    // BUG 4: reference bakes tl=-r, tr=-l into setMotors();
+static int8_t SIGN_R = 1;    // here the equivalent is BOTH signs +1: motorR()'s dir
+                             // bits are already mirrored (IN3=pwm<0), so +pwm drives
+                             // BOTH wheels forward on the current unit. The old
+                             // -1/-1 pair came from the OLD robot (its own comment
+                             // admits "WRONG on the current unit: both-wheels-fwd =
+                             // rotation"), and -1 on the RIGHT double-flips the
+                             // mirrored mapping (arc/spin requests came out
+                             // backward). Runtime flip: 'j' left / 'J' right;
+                             // save with 'E'; verify with 'M' on the floor.'
 
 // ===== sensor (the ONLY library object + the two arrays) =====
 TRSensors trs = TRSensors();               // constructor owns D10-D13 (TLC1543) - never touch those pins
@@ -196,19 +216,65 @@ bool lineLost(int e) {
   return abs(e) > LOST_LIMIT;   // +-2001 = the library's -1 / 4001 lost sentinels
 }
 
+// BUG 2: auto-wobble calibration (reference behaviour). 24 cycles, ~80 ms each,
+// alternating spin direction, trs.calibrate() at the END of each cycle so every
+// sensor sweeps across the full brightness range while the wheels wiggle.
+// No human rotation needed - the robot calibrates itself wherever it sits.
+// 'W' keeps the old passive 10 s window as an OPTIONAL manual recalibration.
+static const uint8_t  WOBBLE_CYCLES     = 24;
+static const uint16_t WOBBLE_HALF_MS    = 80;    // per half-cycle (one spin direction)
+static const int      WOBBLE_SPIN_PWM   = 120;   // above PWM_MIN so the wiggle really moves
+static const unsigned long CALIB_WINDOW_MS = 10000;   // legacy 'W' warmup window
+
+void driveWheels(int leftSpeed, int rightSpeed);   // forward decl: runCalibration wobbles via driveWheels
+
 /* ===== Stage 1: calibration core (shared by setup and 'W') ===== */
 void runCalibration() {
-  // 400 calls x 10 reads each = ~10 s; strip must sweep line + background in that window
-  for (int i = 0; i < 400; i++) {
-    trs.calibrate();
+  for (uint8_t c = 0; c < WOBBLE_CYCLES; c++) {
+    // alternate direction: c even -> spin left, c odd -> spin right
+    if (c & 1) driveWheels(-WOBBLE_SPIN_PWM, WOBBLE_SPIN_PWM);
+    else       driveWheels( WOBBLE_SPIN_PWM, -WOBBLE_SPIN_PWM);
+    unsigned long t0 = millis();
+    while (millis() - t0 < WOBBLE_HALF_MS) { /* busy-wait one half-cycle */ }
+    trs.calibrate();          // reference: sample at the end of each cycle
+  }
+  motorsStop();
+}
+
+// Span gate + visible spans: a collapsed channel (span 0, e.g. the 24.11 bench
+// bug: 400-loop closed in ~0.3 s -> all 937/937) used to load silently and look
+// like "no line at all". Span < 150 = the strip never saw real contrast.
+bool calibrationLooksValid() {
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+    if (trs.calibratedMax[i] <= trs.calibratedMin[i]) return false;
+    if ((int)trs.calibratedMax[i] - (int)trs.calibratedMin[i] < 150) return false;
+  }
+  return true;
+}
+
+void printCalibrationSpans() {
+  Serial.print(F("SPAN 0..4: "));
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+    Serial.print((int)trs.calibratedMax[i] - (int)trs.calibratedMin[i]);
+    if (i < NUM_SENSORS - 1) Serial.print(',');
+  }
+  Serial.println(calibrationLooksValid() ? F("  OK") : F("  INVALID - collapsed channel"));
+  // per-channel collapsed warning, moved here from the setup() EEPROM branch so
+  // all three calibration paths (boot calib, warmup, EEPROM load) report it
+  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+    if (trs.calibratedMin[i] >= trs.calibratedMax[i]) {
+      Serial.print(F("WARN ch")); Serial.print(i);
+      Serial.println(F(": min >= max - channel never saw contrast; recalibrate (W then E)"));
+    }
   }
 }
 
 // Stage 6: warmup calibration at the track. Lighting differs across the room and the
 // battery sags during a session - recalibrate ON SITE right before the demo runs.
-// Allowed to block 10 s: the robot is stationary, wheels off, rotated by hand.
+// Blocked window is allowed: 'W' is an explicit operator action (refused while the
+// wheels are live). Uses the SAME auto-wobble movement, so it works unattended too.
 void warmupCalibrate() {
-  Serial.println(F("CALIBRATING (warmup)... rotate the robot so the strip crosses the line"));
+  Serial.println(F("CALIBRATING (warmup, auto-wobble)..."));
   digitalWrite(PIN_LED, HIGH);
   runCalibration();
   digitalWrite(PIN_LED, LOW);
@@ -216,7 +282,8 @@ void warmupCalibrate() {
   printValues("MIN 0..4: ", trs.calibratedMin);
   printValues("MAX 0..4: ", trs.calibratedMax);
   Serial.println(F("polarity check: MIN range = dark end (the line), MAX = bright end (background)"));
-  lastTick = millis();   // no catch-up tick burst after the 10 s block
+  printCalibrationSpans();       // gate visibility: catch a collapsed window right away
+  lastTick = millis();   // no catch-up tick burst after the ~4 s block (same as 'M')
   prevTickMs = 0;        // skip one dt sample
 }
 
@@ -245,18 +312,13 @@ bool calibrationLoadFromEEPROM() {
   EEPROM.get(CALIB_EEPROM_ADDR + 32, kdS);
   EEPROM.get(CALIB_EEPROM_ADDR + 36, baseS);
   EEPROM.get(CALIB_EEPROM_ADDR + 38, crcStored);
-  // CRC8 over bytes 1..37 (wl + cmin + cmax + signs + gains = 37 bytes)
+  // CRC8 over bytes 1..37 - hashed DIRECTLY from EEPROM (not from the read
+  // temporaries): the temporaries' in-memory layout is host-dependent
+  // (unsigned int = 2 B on AVR, 4 B on the host harness), so hashing them made
+  // the CRC layout-dependent. Hashing the EEPROM bytes keeps the v5 layout
+  // identical on AVR and host.
   crcCalc = 0;
-  uint8_t* p;
-  p = (uint8_t*)&wl;                  for (int i = 0; i < 1;  i++) crcCalc = _crc8_update(crcCalc, p[i]);
-  p = (uint8_t*)cmin;                 for (int i = 0; i < 10; i++) crcCalc = _crc8_update(crcCalc, p[i]);
-  p = (uint8_t*)cmax;                 for (int i = 0; i < 10; i++) crcCalc = _crc8_update(crcCalc, p[i]);
-  p = (uint8_t*)&kpS;                 for (int i = 0; i < 4;  i++) crcCalc = _crc8_update(crcCalc, p[i]);
-  p = (uint8_t*)&kiS;                 for (int i = 0; i < 4;  i++) crcCalc = _crc8_update(crcCalc, p[i]);
-  p = (uint8_t*)&kdS;                 for (int i = 0; i < 4;  i++) crcCalc = _crc8_update(crcCalc, p[i]);
-  p = (uint8_t*)&baseS;               for (int i = 0; i < 2;  i++) crcCalc = _crc8_update(crcCalc, p[i]);
-  crcCalc = _crc8_update(crcCalc, sl);
-  crcCalc = _crc8_update(crcCalc, sr);
+  for (uint8_t a = 1; a <= 37; a++) crcCalc = _crc8_update(crcCalc, EEPROM.read(CALIB_EEPROM_ADDR + a));
 
   if (crcCalc != crcStored) return false;   // CRC fail = treat as empty, never load garbage
   // per-field range guards: keep ANY corrupted/garbage block out regardless
@@ -268,6 +330,7 @@ bool calibrationLoadFromEEPROM() {
   if (kiS < 0.0f || kiS > 5.0f) return false;
   if (kdS < 0.0f || kdS > 50.0f) return false;
   if (baseS < 0 || baseS > 255) return false;
+  if (baseS < PWM_MIN) baseS = PWM_MIN;   // a stored 50 must never come back (clamp trap fix)
 
   // commit only after verification
   whiteLine = wl;                     // v5 byte 1 = polarity (0 = dark line)
@@ -280,6 +343,19 @@ bool calibrationLoadFromEEPROM() {
   for (int i = 0; i < NUM_SENSORS; i++) {
     trs.calibratedMin[i] = cmin[i];
     trs.calibratedMax[i] = cmax[i];
+  }
+  return true;
+}
+
+// BUG 3 helper: run the full load path INCLUDING the span gate. Returns false when
+// the block is absent, CRC-invalid, range-invalid, OR a silent collapsed calibration
+// (min ~ max). The caller decides whether to fall back to the auto-wobble calib.
+bool calibrationLoadFromEEPROMValidated() {
+  if (!calibrationLoadFromEEPROM()) return false;
+  if (!calibrationLooksValid()) {
+    Serial.println(F("WARN: EEPROM calibration loaded but SPAN INVALID - collapsed channel (min ~ max)"));
+    Serial.println(F("WARN: ignoring it - running fresh auto-wobble calibration instead"));
+    return false;
   }
   return true;
 }
@@ -300,18 +376,10 @@ void calibrationSaveToEEPROM() {
   EEPROM.put(CALIB_EEPROM_ADDR + 32, kd);
   EEPROM.put(CALIB_EEPROM_ADDR + 36, baseSpeed);
 
-  // CRC8 over the same 37 bytes
+  // CRC8 over the same 37 bytes, hashed from the EEPROM image (layout-independent;
+  // see the matching comment in calibrationLoadFromEEPROM)
   uint8_t crc = 0;
-  uint8_t* p;
-  p = (uint8_t*)&wl;                  for (int i = 0; i < 1;  i++) crc = _crc8_update(crc, p[i]);
-  p = (uint8_t*)trs.calibratedMin;    for (int i = 0; i < 10; i++) crc = _crc8_update(crc, p[i]);
-  p = (uint8_t*)trs.calibratedMax;    for (int i = 0; i < 10; i++) crc = _crc8_update(crc, p[i]);
-  p = (uint8_t*)&kp;                  for (int i = 0; i < 4;  i++) crc = _crc8_update(crc, p[i]);
-  p = (uint8_t*)&ki;                  for (int i = 0; i < 4;  i++) crc = _crc8_update(crc, p[i]);
-  p = (uint8_t*)&kd;                  for (int i = 0; i < 4;  i++) crc = _crc8_update(crc, p[i]);
-  p = (uint8_t*)&baseSpeed;           for (int i = 0; i < 2;  i++) crc = _crc8_update(crc, p[i]);
-  crc = _crc8_update(crc, sl);
-  crc = _crc8_update(crc, sr);
+  for (uint8_t a = 1; a <= 37; a++) crc = _crc8_update(crc, EEPROM.read(CALIB_EEPROM_ADDR + a));
   EEPROM.put(CALIB_EEPROM_ADDR + 38, crc);
 }
 
@@ -333,7 +401,7 @@ void pidReset() {
   filteredError = 0.0f;
   prevFilteredError = 0.0f;
   filterSeeded = false;
-  Serial.println(F("PIDRESET"));
+  if (trace) Serial.println(F("PIDRESET"));   // BUG 10: in-loop print must be trace-gated
 }
 
 int pidStep(int error) {
@@ -384,10 +452,12 @@ int pidStep(int error) {
 }
 
 /* ===== Stage 3: correction split (clip-only) ===== */
-// SIGN FIX (bench 21.11): with the calibrated position path a POSITIVE raw u
-// steered AWAY from the line, so the correction is negated ONCE here at the
-// single point where it is applied to the motors. SIGN_L/SIGN_R are correct
-// (M self-test) and stay untouched.
+// SIGN 27.11 (twice-fixed): static-slide test proved the negation belongs here.
+// With trs.readLine(): e>0 = line LEFT of centre (position < 2000), and to turn
+// RIGHT toward it L=base+u must be SMALLER than R=base-u, so the applied u must
+// be NEGATIVE -> negate ONCE here. SIGN_L/SIGN_R=-1 motor wiring supplies the
+// other flip; the two together were verified by the 21.11 bench originally.
+// No negation (brief 27.11 afternoon state) steered AWAY - robot rotated in place.
 // After negation: error>0 -> applied u<0 -> L=base+u < R=base-u -> turns
 // toward the line. lastU/lastGoodU hold the RAW pidStep output; the trace
 // dump applies the same negation (L = base-u, R = base+u).
@@ -398,7 +468,27 @@ int pidStep(int error) {
 // wheel at exactly 0 (true stop), never reverse. Search spin intentionally
 // bypasses this clamp (its own path, see applySearchMovement).
 void applyCorrection(int uIn) {
-  int u = -uIn;                       // the ONE sign flip (requirement 3)
+  // baseSpeed clamp replaces the old hard-stop guard: a base below PWM_MIN
+  // (e.g. a stored 50) used to silently kill EVERY drive tick via motorsStop().
+  // One-shot warning; clamped so the tick still drives (inner wheel floors at 0
+  // anyway thanks to the +-baseSpeed clamp below). Before the dry-run branch and
+  // before L/R are built, so the clamp is visible in DRY traces too.
+  static bool baseClampWarned = false;
+  if (baseSpeed < PWM_MIN) {
+    baseSpeed = PWM_MIN;
+    if (!baseClampWarned) {
+      Serial.print(F("WARN baseSpeed raised to PWM_MIN="));
+      Serial.println(PWM_MIN);
+      baseClampWarned = true;
+    }
+  }
+
+  // SIGN 27.11 (twice-fixed): static-slide test PROVED the negation belongs here.
+  // e>0 (line LEFT of centre, position 1039) must turn the robot RIGHT ->
+  // L=base+u must be SMALLER than R=base-u -> applied u must be NEGATIVE ->
+  // u = -uIn. The 27.11 no-negation change (based on a wrong readLine-convention
+  // guess) made the robot steer AWAY - confirmed on floor (rotates in place).
+  int u = -uIn;                       // the ONE sign flip (restored 27.11 evening)
   if (u >  baseSpeed) u =  baseSpeed; // inner wheel stops, never reverses
   if (u < -baseSpeed) u = -baseSpeed;
   int leftSpeed  = baseSpeed + u;
@@ -408,12 +498,6 @@ void applyCorrection(int uIn) {
   if (leftSpeed  < -PWM_MAX) leftSpeed  = -PWM_MAX;
   if (rightSpeed >  PWM_MAX) rightSpeed =  PWM_MAX;
   if (rightSpeed < -PWM_MAX) rightSpeed = -PWM_MAX;
-
-  if (baseSpeed < PWM_MIN) {
-    motorsStop();
-    if (trace) Serial.println(F("GUARD baseSpeed < pwmMin, motors held"));
-    return;
-  }
 
   if (!driving || dryRun) {
     if (trace) {
@@ -440,7 +524,7 @@ int deadBandCompensate(int pwm) {
   if (pwm == 0) return 0;             // true stop (inner wheel at u=+-baseSpeed lands here)
   int mag = abs(pwm);
   if (mag > PWM_MAX) mag = PWM_MAX;
-  int mapped = PWM_MIN + ((PWM_MAX - PWM_MIN) * mag) / PWM_MAX;
+  long mapped = PWM_MIN + ((long)(PWM_MAX - PWM_MIN) * mag) / PWM_MAX;
   return (pwm > 0) ? mapped : -mapped;
 }
 
@@ -543,6 +627,7 @@ bool isCrossing() {
 }
 
 // LED blink while a crossing is held: FOLLOWING = off, SEARCHING = on, crossing = blink
+
 void blinkCrossingLed() {
   if (millis() - lastBlinkMs >= 50) {
     blinkState = !blinkState;
@@ -552,27 +637,33 @@ void blinkCrossingLed() {
 }
 
 /* ===== Stage 5: search movement =====
-   spin in place toward lastSeenSide - safest first choice: does not carry the robot
-   away from where the line was lost; chosen over arc (wrong radius can miss) and
-   reverse (needs path memory we do not have). KNOWN LIMITATION for the demo: a spin
-   cannot find a line lost "ahead" (sharp bend taken on the outside) - the sweep never
-   crosses it; the timeout stop is the fallback in that case.
+   BUG 7: ARC search (reference behaviour), replaces the old pure spin.
+   A spin only sweeps the strip sideways in place - it can NEVER find a line
+   lost AHEAD (sharp bend taken on the outside). The arc sweeps forward AND
+   toward the lost side: the inner wheel grows from -85 (reverse) toward +145
+   while the outer wheel holds 150, so the turn radius opens up over time and
+   the strip sweeps a widening cone in the direction of the lost line.
    Calls driveWheels() DIRECTLY - deliberately bypasses the +-baseSpeed clamp of
-   applyCorrection(): a spin needs opposite wheel directions, which the clamp
-   would forbid. See the note above deadBandCompensate(). */
+   applyCorrection(): the arc inner wheel intentionally starts REVERSED. See
+   the note above deadBandCompensate(). */
+static float searchInner = -85.0f;    // arc inner-wheel request, reset on search entry
+
 void applySearchMovement(int side) {
   if (!driving || dryRun) {
     if (trace) {
-      Serial.print(F("DRYSPIN side="));
+      Serial.print(F("DRYARC side="));
       Serial.print(side < 0 ? 'L' : 'R');
-      Serial.print(F(" L=")); Serial.print(side < 0 ? -searchSpinSpeed : searchSpinSpeed);
-      Serial.print(F(" R=")); Serial.println(side < 0 ? searchSpinSpeed : -searchSpinSpeed);
+      Serial.print(F(" inner=")); Serial.print((int)searchInner);
+      Serial.print(F(" outer=150"));
+      Serial.println();
     }
     motorsStop();
     return;
   }
-  if (side < 0) driveWheels(-searchSpinSpeed, +searchSpinSpeed);   // spin left
-  else          driveWheels(+searchSpinSpeed, -searchSpinSpeed);   // spin right
+  // BUG 7: inner grows 0.8 per tick toward +145, outer holds 150
+  searchInner = min(145.0f, searchInner + 0.8f);
+  if (side < 0) driveWheels((int)searchInner, 150);   // arc left: line was last seen left
+  else          driveWheels(150, (int)searchInner);   // arc right: line was last seen right
 }
 
 /* ===== Stage 5 state machine + Stage 6 crossing override ===== */
@@ -580,8 +671,14 @@ void stateMachineStep(int e) {
   lastU = 0;
 
   if (state == FOLLOWING) {
-    // 'F' fakes one lost tick so the search can be exercised on the bench
-    bool lost = lineLost(e) || forceSearch;
+    // 27.11 lost-tick debounce: bench 27.11 proved ONE lost tick happens even
+    // standing still ON the line (cal=0,0,938,0,0: only one sensor > 300, gap
+    // flicker) - each such tick used to trigger a full spin burst -> the robot
+    // rotated in place. Require SEARCH_LOST_DEBOUNCE consecutive lost ticks.
+    if (lineLost(e)) { if (lostRun < 250) lostRun++; }
+    else lostRun = 0;
+    // 'F' still forces immediately: the bench test must stay one-keystroke
+    bool lost = (lostRun >= SEARCH_LOST_DEBOUNCE) || forceSearch;
     forceSearch = false;
 
     if (lost) {
@@ -595,6 +692,8 @@ void stateMachineStep(int e) {
       searchFoundCount = 0;
       searchTimedOut = false;
       searchDisabledMsgDone = false;
+      lostRun = 0;                    // debounce counter restarts on entry
+      searchInner = -85.0f;           // BUG 7: arc inner wheel restarts at -85 each search
       blinkState = false;             // search LED = steady on takes over from blink
       digitalWrite(PIN_LED, HIGH);
       if (trace) {
@@ -610,7 +709,7 @@ void stateMachineStep(int e) {
       crossingUntilMs = millis() + CROSSING_HOLD_MS;
       lastU = lastGoodU;
       if (record) crossingEvent = true;             // t=-2 sentinel for the trace
-      if (trace && fresh) Serial.println(F("CROSSING detected"));
+      if (trace && fresh) Serial.println(F("CROSSING detected"));   // BUG 10: trace-gated
       // HOLD last correction, NOT "drive straight": the stripe is short and by the
       // time it is detected the robot has mostly crossed it - keeping the last good
       // correction stays on the arc that was working; straight would push it off
@@ -642,8 +741,9 @@ void stateMachineStep(int e) {
   // state could never leave SEARCHING once entered with searchEnabled=0
   // (stuck 45 min at school). searchEnabled now gates ONLY the search motion.
   if (!lineLost(e)) {
-    // one good reading is NOT enough: during a fast spin the strip can sweep across
-    // the line accidentally (assignment warning) - require N consecutive readings
+    // BUG 9: a SINGLE in-range reading ends the search (foundReadingsNeeded=1,
+    // reference behaviour). pidReset() below already clears the controller state,
+    // and SEARCH_LOST_DEBOUNCE=5 on entry stops single-flicker false searches.
     searchFoundCount++;
     if (searchFoundCount >= foundReadingsNeeded) {
       pidReset();   // enter following with a clean controller state
@@ -843,6 +943,7 @@ void handleLine(const char* buf) {
         // start from a clean state machine: a stale SEARCHING (e.g. after the
         // timeout stop) must not survive a manual 'g' start
         state = FOLLOWING;
+        lostRun = 0;                  // fresh run: no stale lost count
         searchStartTime = millis();   // fresh search window if the line is lost right away
         searchFoundCount = 0;         // found-line counter cleared
         searchTimedOut = false;
@@ -852,6 +953,8 @@ void handleLine(const char* buf) {
         driving = true;
         dryRun = false;
         pidReset();
+        lastTick   = millis();   // no catch-up tick burst after the 3 s countdown
+        prevTickMs = 0;          // skip one dt sample
         Serial.print(F("DRIVING kp=")); Serial.print(kp, 3);
         Serial.print(F(" ki=")); Serial.print(ki, 4);
         Serial.print(F(" kd=")); Serial.print(kd, 3);
@@ -873,9 +976,18 @@ void handleLine(const char* buf) {
     case 'i':
       ki = atof(arg); Serial.print(F("ki=")); Serial.println(ki, 4);
       break;
-    case 'b':
-      baseSpeed = atoi(arg); Serial.print(F("baseSpeed=")); Serial.println(baseSpeed);
+    case 'b': {
+      // clamp into [PWM_MIN, PWM_MAX]: a base below the dead band used to hit the
+      // applyCorrection() hard-stop guard (every drive tick silently killed)
+      int requested = atoi(arg);
+      baseSpeed = requested;
+      if (baseSpeed < PWM_MIN) baseSpeed = PWM_MIN;
+      if (baseSpeed > PWM_MAX) baseSpeed = PWM_MAX;
+      Serial.print(F("baseSpeed="));
+      Serial.println(baseSpeed);
+      if (baseSpeed != requested) Serial.println(F("note: requested value outside PWM_MIN..PWM_MAX - clamped"));
       break;
+    }
     case 'l':
       iLimit = atof(arg); Serial.print(F("iLimit=")); Serial.println(iLimit, 1);
       break;
@@ -902,6 +1014,7 @@ void handleLine(const char* buf) {
       Serial.print(F("record=")); Serial.println(record ? 1 : 0);
       break;
     case 'D':
+      if (driving && !dryRun) { Serial.println(F("REFUSED - send s first")); break; }
       dumpBuffer();
       break;
     case 'z':
@@ -1025,7 +1138,14 @@ void handleLine(const char* buf) {
       warmupCalibrate();
       break;
     case 'E':
-      // explicit save only - EEPROM has ~100k write cycles, never auto-save
+      // explicit save only - EEPROM has ~100k write cycles, never auto-save.
+      // Gate: a collapsed calibration (span 0) must not be persisted - it would
+      // look like "no line at all" after every boot until X clears it.
+      if (!calibrationLooksValid()) {
+        Serial.println(F("REFUSED - calibration invalid, run W and check SPAN"));
+        printCalibrationSpans();
+        break;
+      }
       calibrationSaveToEEPROM();
       Serial.println(F("CALIB SAVED TO EEPROM"));
       break;
@@ -1106,17 +1226,21 @@ void setup() {
   Serial.println(F("baud=9600 - send h for the full command list"));
   Serial.println(F("LAB2 Stage 6 - test track (TRSensors library refactor)"));
 
-  // EEPROM persistence (Option A): try the saved calibration first; only if it is
-  // absent or CRC-invalid do we run the ~10 s hand-rotation calibration
-  if (calibrationLoadFromEEPROM()) {
+  // EEPROM persistence (Option A): try the saved calibration first. BUG 3: the
+  // load path now includes the SPAN gate - a saved collapsed calibration
+  // (min ~ max, e.g. the 24.11 400-loop bug) is rejected, not silently reloaded.
+  // Only when no valid data exists do we run the auto-wobble calibration (BUG 2),
+  // which needs no human rotation.
+  if (calibrationLoadFromEEPROMValidated()) {
     Serial.println(F("EEPROM: calibration loaded (run X to clear)"));
     printValues("MIN 0..4: ", trs.calibratedMin);
     printValues("MAX 0..4: ", trs.calibratedMax);
     Serial.print(F("white_line=")); Serial.print(whiteLine ? 1 : 0);
     Serial.println(F(" (0 = dark line, from the bench measurement; 'w' flips)"));
+    printCalibrationSpans();    // spans + per-channel WARN on every load path
   } else {
-    Serial.println(F("EEPROM: no saved calibration (run W, then E to save)"));
-    Serial.println(F("CALIBRATING... rotate the robot so the strip crosses the line"));
+    Serial.println(F("EEPROM: no valid saved calibration"));
+    Serial.println(F("CALIBRATING (auto-wobble, 24 cycles x 80 ms)..."));
     digitalWrite(PIN_LED, HIGH);
     runCalibration();
     digitalWrite(PIN_LED, LOW);
@@ -1126,12 +1250,14 @@ void setup() {
     Serial.print(F("white_line=")); Serial.print(whiteLine ? 1 : 0);
     Serial.println(F(" (0 = dark line, measured 09-11: line LOW ~170-350, background HIGH ~700-900)"));
     Serial.println(F("polarity check: MIN range = dark end (the line), MAX = bright end (background); re-check with p"));
+    printCalibrationSpans();    // gate visibility on the boot calibration path too
   }
 
   Serial.print(F("state=FOLLOWING searchEnabled=")); Serial.println(searchEnabled ? 1 : 0);
-  Serial.print(F("dryRun=")); Serial.print(dryRun ? 1 : 0);
-  Serial.print(F(" driving=")); Serial.println(driving ? 1 : 0);
+  Serial.print(F("driving=")); Serial.print(driving ? 1 : 0);
+  Serial.print(F(" dryRun=")); Serial.println(dryRun ? 1 : 0);
   Serial.print(F("defaults: kp=")); Serial.print(kp, 3);
+  Serial.print(F(" ki=")); Serial.print(ki, 4);
   Serial.print(F(" kd=")); Serial.print(kd, 3);
   Serial.print(F(" base=")); Serial.print(baseSpeed);
   Serial.print(F(" search=")); Serial.print(searchEnabled ? 1 : 0);
@@ -1140,13 +1266,19 @@ void setup() {
   Serial.println(F(" (0 = dark line; 'w' flips, E saves)"));
   Serial.print(F("signs: sign_l=")); Serial.print(SIGN_L);
   Serial.print(F(" sign_r=")); Serial.println(SIGN_R);
-  Serial.println(F("new robot? wheels up, send M, fix with j/J, then E to save"));
-  Serial.println(F("g starts in 3 s (s cancels) - k/i/d/b retune live"));
+  Serial.println(F("new robot? wheels up, send s first, then M, fix with j/J, then E to save"));
+  Serial.println(F("DRIVING on power-up - s stops, g restarts; k/i/d/b retune live"));
   Serial.println(F("at the track: recalibrate with W under the target lighting"));
 
-  motorsStop();   // last line of setup: safe state
+  // BUG 1: last line of setup = motors live, following from the first tick.
+  // (The old code called motorsStop() here, which combined with driving=false
+  // made the robot sit dead until 'g'.)
+  lastTick = millis();
+  prevTickMs = 0;    // skip one dt sample on the first control tick
 }
 
+
+static const unsigned long PRINT_PERIOD_MS = 200;
 // fixed-period non-blocking loop, LAB1 pattern: lastTick += period keeps the
 // cadence drift-free even if a tick overruns
 void loop() {

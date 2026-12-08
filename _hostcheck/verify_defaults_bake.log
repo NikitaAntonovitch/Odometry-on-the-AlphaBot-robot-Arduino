@@ -1,0 +1,27 @@
+# verify_defaults_bake.log — Bug 2 Option A applied to lab2_stage6_track.ino (2026-11-09)
+
+Changed initializers only (lines 80, 90, 92, 93): kp 0.0f->0.3f, kd 0.0f->1.0f,
+baseSpeed 0->90, searchEnabled false->true. ki already 0.0f. No other edits.
+EEPROM cal block (0xA5) untouched; no EEPROM gains block exists (Option B skipped).
+
+COMPILE NEW DEFAULTS (arduino-cli, IDE-bundled, fqbn arduino:avr:uno, --warnings more):
+  warnings: 0
+  Sketch uses 16550 bytes (51%) of program storage space. Maximum is 32256 bytes.
+  Global variables use 1518 bytes (74%) of dynamic memory, leaving 530 bytes for local variables. Maximum is 2048 bytes.
+
+COMPILE REVERTED COPY (identical code, OLD defaults, for delta):
+  Sketch uses 16538 bytes (51%).
+  Global variables use 1517 bytes (74%), leaving 531 bytes.
+
+RAM DELTA: 1517 -> 1518 B (+1 B: nonzero baseSpeed init moves 2 B into .data,
+rounded up in the 1 KB bucket). Both report 74%. No new variables.
+
+CONFIG PATH DESK-CHECK (no hardware at home): no gains-load code exists, so on
+boot the globals hold exactly the initializer values; 'C' prints Serial.print(kp,3),
+(ki,4), (kd,3), baseSpeed, searchEnabled?1:0 -> the line below is the deterministic
+boot output with cleared EEPROM (hardware confirmation pending at school):
+  CONFIG kp=0.300 ki=0.0000 kd=1.000 base=90 iLimit=1000.0 smoothError=0
+    search: enabled=1 spin=120 timeoutMs=3000 foundNeeded=3
+
+DISCREPANCY FLAGGED (not fixed - out of task scope): setup() banner line 820
+still prints "all gains 0, base 0 - set k/i/d/b" which is now stale.

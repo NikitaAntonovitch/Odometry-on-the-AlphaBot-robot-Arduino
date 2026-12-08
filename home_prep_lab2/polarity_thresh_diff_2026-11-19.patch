@@ -1,0 +1,310 @@
+--- _github_upload/lab2_stage6_track/lab2_stage6_track.ino	2026-11-13 18:52:57.661173500 +0100
++++ lab2_stage6_track/lab2_stage6_track.ino	2026-11-20 15:06:54.072479100 +0100
+@@ -33,9 +33,10 @@
+    16       2     calibratedMax[2]
+    18       2     calibratedMax[3]
+    20       2     calibratedMax[4]
+-   22       1     CRC8 checksum (over bytes 1..21)
++   22       2     lineThresh (int, little-endian; added 2026-11-19 raw-path change)
++   24       1     CRC8 checksum (over bytes 1..23)
+    -------------------------------
+-   Total: 23 bytes used, 1001 bytes free on UNO (1024 byte EEPROM).
++   Total: 25 bytes used, 999 bytes free on UNO (1024 byte EEPROM).
+    Writes happen ONLY on the explicit 'E' command (EEPROM ~100k cycles). */
+ 
+ static const uint8_t  CALIB_EEPROM_MAGIC = 0xA5;
+@@ -50,11 +51,39 @@
+   return crc;
+ }
+ 
+-static const unsigned long SERIAL_BAUD = 9600;
++static const unsigned long SERIAL_BAUD = 9600;    // baud MUST match monitor
+ static const uint8_t NUM_SENSORS = 5;             // Stage 1
+ static const int SETPOINT = 2000;                 // Stage 2
+ static const int LOST_LIMIT = 2000;               // Stage 2
+-static bool white_line = false;   // set from Stage 1 polarity measurement; flip with 'w' if unsure at school
++// raw-ADC reference levels (measured 2026-11-19): black line ~400, grey floor
++// ~800, white stripe ~980. Threshold = midpoint black/grey -> grey and white
++// get ZERO weight, only the narrow black line drives the position.
++static const int BLACK_RAW = 400;
++static const int GREY_RAW  = 800;
++static int lineThresh = (BLACK_RAW + GREY_RAW) / 2;   // 600; live: t<val>, saved with E
++static const int LINE_LOST_MIN_WEIGHT = 30;   // sum of w below this = no line under strip
++static int lastGoodLinePos = 2000;            // direction memory for the lost-line sentinel
++// POLARITY (flipped 2026-11-19). Diagnostic that forced the flip: line under
++// sensor 3 (RIGHT of centre, raw 721 = darkest reading) was reported as
++// linePos=1680 LEFT - the weighted average was chasing the bright background
++// pixels, so the controller steered AWAY from the dark line into the white gap.
++// TRAPS - read before flipping this back:
++//  - TRSensors.cpp inverts every value (1000-value) when white_line is FALSE,
++//    even though its own header comment claims the opposite (doc-vs-code bug,
++//    good demo answer). On this robot the dark line reads LOW raw, so
++//    white_line=0 pointed AT the line (HW-verified 09-11) and white_line=1
++//    points at the background. If avoidance behaviour ever returns, flip back
++//    at runtime with 'w' and verify with 'p' (side must match the real side) -
++//    no recompile needed.
++//  - 'E' saves white_line into EEPROM byte 1 and setup() auto-loads it BEFORE
++//    the defaults print, so a saved value overrides this initializer on every
++//    boot (reflashing does NOT reset it). 'X' clears the block; 'W'+'E'
++//    re-saves with the polarity currently active.
++// 2026-11-19: readError() switched to the raw-threshold path (lineThresh) and
++// no longer calls trs.readLine(), so this flag no longer affects line position
++// or crossing detection. Kept (still saved by 'E') only for EEPROM byte-1
++// layout compatibility.
++static bool white_line = true;   // runtime flip: 'w'; persist across resets: 'E'
+ 
+ static const int PWM_MAX = 255;                   // Stage 3
+ static const int PWM_MIN = 85;                    // LAB1 dead band 75 + margin
+@@ -124,10 +153,33 @@
+ static int lastLinePos = 0;
+ static int lastU = 0;   // correction of THIS tick, for the trace row
+ 
+-/* ===== Stage 2: measurement (unchanged) ===== */
+-// SIGNED int — never change this type, the lost-line sign depends on it
++/* ===== Stage 2: measurement (raw-threshold path, replaced trs.readLine() 2026-11-19) =====
++   The track is a NARROW BLACK LINE on a WIDE WHITE STRIPE on GREY FLOOR. The
++   library's readLine() weighted average cannot separate "partly dark grey" from
++   "black line", so the robot centred on the white stripe. This path:
++   - weights ONLY dark readings: w = lineThresh - raw (black ~400 -> w ~200);
++     grey ~800 and white ~980 are above the threshold and contribute nothing
++   - same 0..4000 position scale, same error = linePos - SETPOINT convention
++   - calibration NOT used on this path (W/E/L/X still work, just unused here)
++   SIGNED int - never change this type, the lost-line sign depends on it. */
+ int readError() {
+-  lastLinePos = trs.readLine(sensorValues, white_line);
++  trs.AnalogRead(rawValues);
++  long sum = 0;
++  long weighted = 0;
++  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
++    int w = lineThresh - (int)rawValues[i];   // dark sensor = big weight
++    if (w < 0) w = 0;                         // grey/white floor: zero weight
++    sum += w;
++    weighted += (long)w * (i * 1000);
++  }
++  if (sum < LINE_LOST_MIN_WEIGHT) {
++    // library sentinel convention kept: -1 last seen LEFT, 4001 last seen RIGHT,
++    // so lineLost() and the search-side derivation work unchanged
++    lastLinePos = (lastGoodLinePos < SETPOINT) ? -1 : 4001;
++  } else {
++    lastLinePos = (int)(weighted / sum);
++    lastGoodLinePos = lastLinePos;            // direction memory for the sentinel
++  }
+   return lastLinePos - SETPOINT;
+ }
+ 
+@@ -257,24 +309,33 @@
+   // read the full block into temporaries, verify CRC, then commit
+   uint8_t wl;
+   unsigned int cmin[NUM_SENSORS], cmax[NUM_SENSORS];
++  int lt;
+   uint8_t crcStored, crcCalc;
+ 
+   EEPROM.get(CALIB_EEPROM_ADDR + 1, wl);
+   for (int i = 0; i < NUM_SENSORS; i++) EEPROM.get(CALIB_EEPROM_ADDR + 2 + i * 2, cmin[i]);
+   for (int i = 0; i < NUM_SENSORS; i++) EEPROM.get(CALIB_EEPROM_ADDR + 12 + i * 2, cmax[i]);
+-  EEPROM.get(CALIB_EEPROM_ADDR + 22, crcStored);
++  EEPROM.get(CALIB_EEPROM_ADDR + 22, lt);
++  EEPROM.get(CALIB_EEPROM_ADDR + 24, crcStored);
+ 
+-  // CRC8 over bytes 1..21 (wl + cmin + cmax = 21 bytes)
++  // CRC8 over bytes 1..23 (wl + cmin + cmax + lineThresh = 23 bytes)
+   crcCalc = 0;
+   uint8_t* p;
+   p = (uint8_t*)&wl;                  for (int i = 0; i < 1;  i++) crcCalc = _crc8_update(crcCalc, p[i]);
+   p = (uint8_t*)cmin;                 for (int i = 0; i < 10; i++) crcCalc = _crc8_update(crcCalc, p[i]);
+   p = (uint8_t*)cmax;                 for (int i = 0; i < 10; i++) crcCalc = _crc8_update(crcCalc, p[i]);
++  p = (uint8_t*)&lt;                  for (int i = 0; i < 2;  i++) crcCalc = _crc8_update(crcCalc, p[i]);
+ 
+   if (crcCalc != crcStored) return false;   // CRC fail = treat as empty, never load garbage
++  // range guard: a v1 block (old 23-byte layout, CRC at 22) would read lt from
++  // {oldCRC, 0xFF} -> high byte 0xFF makes it negative, so it fails here even
++  // if the CRC were lucky - old saves ALWAYS count as "no saved calibration"
++  // (run W + E to write the new layout)
++  if (lt < 0 || lt > 1023) return false;
+ 
+   // commit only after verification
+   white_line = (wl != 0);
++  lineThresh = lt;
+   for (int i = 0; i < NUM_SENSORS; i++) {
+     trs.calibratedMin[i] = cmin[i];
+     trs.calibratedMax[i] = cmax[i];
+@@ -282,21 +343,23 @@
+   return true;
+ }
+ 
+-// save current trs.calibratedMin/Max and white_line to EEPROM (explicit 'E' only)
++// save current trs.calibratedMin/Max, white_line and lineThresh to EEPROM (explicit 'E' only)
+ void calibrationSaveToEEPROM() {
+   EEPROM.put(CALIB_EEPROM_ADDR, CALIB_EEPROM_MAGIC);
+   uint8_t wl = white_line ? 1 : 0;
+   EEPROM.put(CALIB_EEPROM_ADDR + 1, wl);
+   for (int i = 0; i < NUM_SENSORS; i++) EEPROM.put(CALIB_EEPROM_ADDR + 2 + i * 2,  trs.calibratedMin[i]);
+   for (int i = 0; i < NUM_SENSORS; i++) EEPROM.put(CALIB_EEPROM_ADDR + 12 + i * 2, trs.calibratedMax[i]);
++  EEPROM.put(CALIB_EEPROM_ADDR + 22, lineThresh);
+ 
+-  // CRC8 over the same 21 bytes
++  // CRC8 over the same 23 bytes (wl + cmin + cmax + lineThresh)
+   uint8_t crc = 0;
+   uint8_t* p;
+   p = (uint8_t*)&wl;                  for (int i = 0; i < 1;  i++) crc = _crc8_update(crc, p[i]);
+   p = (uint8_t*)trs.calibratedMin;    for (int i = 0; i < 10; i++) crc = _crc8_update(crc, p[i]);
+   p = (uint8_t*)trs.calibratedMax;    for (int i = 0; i < 10; i++) crc = _crc8_update(crc, p[i]);
+-  EEPROM.put(CALIB_EEPROM_ADDR + 22, crc);
++  p = (uint8_t*)&lineThresh;          for (int i = 0; i < 2;  i++) crc = _crc8_update(crc, p[i]);
++  EEPROM.put(CALIB_EEPROM_ADDR + 24, crc);
+ }
+ 
+ // mark EEPROM calibration as invalid (explicit 'X' only)
+@@ -343,16 +406,15 @@
+   Serial.print(F("# DUMP_DONE rows=")); Serial.println(n);
+ }
+ 
+-/* ===== Stage 6: crossing detection ===== */
+-// After readError() has run this tick, sensorValues[] holds the PROCESSED calibrated
+-// values as left by readLine() (white_line applied). In that space "on line" is a
+-// HIGH reading (>300) - the same threshold the library itself uses for its on_line
+-// test, so this inherits the measured white_line and stays correct for either
+-// polarity found in stage 1. No re-read needed: the array is fresh from this tick.
++/* ===== Stage 6: crossing detection (raw-based, updated 2026-11-19) =====
++   readError() fills rawValues[] right before stateMachineStep() runs in the
++   same tick, so no re-read is needed. "On line" = raw BELOW lineThresh:
++   grey (~800) and white (~980) never count, the black line (~400) does -
++   same semantics as the old calibrated >300 test, same hold logic. */
+ bool isCrossing() {
+   uint8_t onLine = 0;
+   for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+-    if (sensorValues[i] > 300) onLine++;
++    if ((int)rawValues[i] < lineThresh) onLine++;
+   }
+   return onLine >= CROSSING_THRESHOLD;
+ }
+@@ -544,6 +606,7 @@
+ /* ===== serial command line parsing (all stages) ===== */
+ static char lineBuf[24];
+ static uint8_t lineLen = 0;
++uint8_t dbgAll6 = 0;             // 'Z' debug: TLC6 dump + D11 idle reads (non-static: TRSensors.cpp weak-defaults it)
+ 
+ void handleLine(const char* buf) {
+   char cmd = buf[0];
+@@ -555,16 +618,21 @@
+ 
+   switch (cmd) {
+     case 'r':
++      if (dbgAll6) { Serial.print(F("D11 idle before=")); Serial.println(digitalRead(11)); }
+       trs.AnalogRead(rawValues);
++      if (dbgAll6) { Serial.print(F("D11 idle after=")); Serial.println(digitalRead(11)); }
+       printValues("RAW  : ", rawValues);
+       break;
++    case 'Z':
++      dbgAll6 = !dbgAll6;
++      Serial.print(F("TLC debug all-6 + D11 idle = ")); Serial.println(dbgAll6);
++      break;
+     case 'c':
+       trs.readCalibrated(sensorValues);
+       printValues("CAL  : ", sensorValues);
+       break;
+     case 'p': {
+-      trs.AnalogRead(rawValues);
+-      int e = readError();
++      int e = readError();   // raw-threshold path fills rawValues itself - print THAT read
+       Serial.print(F("POS raw="));
+       for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+         Serial.print(rawValues[i]);
+@@ -574,6 +642,9 @@
+       Serial.print(F(" error="));   Serial.print(e);
+       Serial.print(F(" lost="));    Serial.print(lineLost(e) ? 1 : 0);
+       Serial.print(F(" side="));    Serial.println(e < 0 ? 'L' : (e > 0 ? 'R' : '?'));
++      Serial.print(F("thr="));      Serial.print(lineThresh);
++      Serial.print(F(" sumW>=30 required for linePos (lost sentinels -1/4001)"));
++      Serial.println();
+       break;
+     }
+     case 'd':
+@@ -645,8 +716,19 @@
+       Serial.print(F("smoothError=")); Serial.println(smoothError ? 1 : 0);
+       break;
+     case 't':
+-      trace = !trace;
+-      Serial.print(F("trace=")); Serial.println(trace ? 1 : 0);
++      // t<val> sets the raw threshold; bare t keeps the trace toggle (same
++      // digit/- split as d vs d<val>)
++      if (argIsNumber) {
++        int v = atoi(arg);
++        if (v < 0) v = 0;          // 0 = every sensor weighs -> meaningless, refuse
++        if (v > 1023) v = 1023;    // above ADC max = nothing is dark -> always lost
++        lineThresh = v;
++        Serial.print(F("lineThresh=")); Serial.println(lineThresh);
++        Serial.println(F("verify with p: black ~400 grey ~800 white ~980"));
++      } else {
++        trace = !trace;
++        Serial.print(F("trace=")); Serial.println(trace ? 1 : 0);
++      }
+       break;
+     case 'R':
+       record = !record;
+@@ -663,6 +745,7 @@
+       white_line = !white_line;
+       Serial.print(F("white_line=")); Serial.println(white_line ? 1 : 0);
+       Serial.println(F("re-check with 'p': line right of centre must give side=R"));
++      Serial.println(F("keep after reset: send E (saves polarity with calibration)"));
+       break;
+     case 'S':
+       searchEnabled = !searchEnabled;
+@@ -737,6 +820,8 @@
+       Serial.print(F("  loop: periodMs=")); Serial.print(LOOP_PERIOD_MS);
+       Serial.print(F(" dt_avg=")); Serial.print(lastDtAvg);
+       Serial.print(F(" over=")); Serial.println(lastOver);
++      Serial.print(F("  line: lineThresh=")); Serial.print(lineThresh);
++      Serial.print(F(" white_line=")); Serial.println(white_line ? 1 : 0);
+       Serial.print(F("  state: state="));
+       Serial.print(state == FOLLOWING ? F("FOLLOWING") : F("SEARCHING"));
+       Serial.print(F(" side="));
+@@ -769,12 +854,13 @@
+       break;
+     case 'h':
+       Serial.println(F("Cmds: r c p d=g-toggle-dryrun g=go(+y) s=stop"));
++      Serial.println(F("      Z=TLC-debug: dump all 6 internal values + D11 idle state"));
+       Serial.println(F("      k<val>=kp i<val>=ki d<val>=kd b<val>=base l<val>=iLimit"));
+-      Serial.println(F("      m=toggle-smoothing t=toggle-trace R=toggle-record D=dump-buffer"));
++      Serial.println(F("      m=toggle-smoothing t=toggle-trace t<val>=lineThresh R=toggle-record D=dump-buffer"));
+       Serial.println(F("      z=pidReset h=help"));
+       Serial.println(F("State cmds: S=toggle-search-enabled Q=state F=force-search"));
+       Serial.println(F("  Search params: a<val>=spinSpeed T<val>=timeoutMs n<val>=foundNeeded"));
+-      Serial.println(F("Stage 6: x=toggle-crossing-handling C=print-config W=warmup-calibrate"));
++      Serial.println(F("Stage 6: x=toggle-crossing-handling C=print-config W=warmup-calibrate w=flip-white-line"));
+       Serial.println(F("EEPROM: E=save-cal  L=load-cal  X=clear-cal"));
+       break;
+     case '\r':
+@@ -824,6 +910,9 @@
+ 
+   Serial.begin(SERIAL_BAUD);
+ 
++  Serial.println(F("[BOOT] LAB2 firmware ready"));
++  Serial.print(F("D11 idle at boot=")); Serial.println(digitalRead(11));   // fault hunt: TLC1543 DATA line, no clocking yet
++  Serial.println(F("baud=9600 cmds: c e s x v r k#.# i#.# d#.# b# p#"));
+   Serial.println(F("LAB2 Stage 6 - test track"));
+ 
+   // EEPROM persistence (Option A): try the saved calibration first; only if it is
+@@ -845,11 +934,11 @@
+ 
+   Serial.println(F("Cmds: r c p d=g-toggle-dryrun g=go(+y) s=stop"));
+   Serial.println(F("      k<val>=kp i<val>=ki d<val>=kd b<val>=base l<val>=iLimit"));
+-  Serial.println(F("      m=toggle-smoothing t=toggle-trace R=toggle-record D=dump-buffer"));
++  Serial.println(F("      m=toggle-smoothing t=toggle-trace t<val>=lineThresh R=toggle-record D=dump-buffer"));
+   Serial.println(F("      z=pidReset h=help"));
+   Serial.println(F("State cmds: S=toggle-search-enabled Q=state F=force-search"));
+   Serial.println(F("  Search params: a<val>=spinSpeed T<val>=timeoutMs n<val>=foundNeeded"));
+-  Serial.println(F("Stage 6: x=toggle-crossing-handling C=print-config W=warmup-calibrate"));
++  Serial.println(F("Stage 6: x=toggle-crossing-handling C=print-config W=warmup-calibrate w=flip-white-line"));
+   Serial.println(F("EEPROM: E=save-cal  L=load-cal  X=clear-cal"));
+   Serial.print(F("state=FOLLOWING searchEnabled=")); Serial.println(searchEnabled ? 1 : 0);
+   Serial.print(F("dryRun=")); Serial.print(dryRun ? 1 : 0);
+@@ -859,6 +948,8 @@
+   Serial.print(F(" base=")); Serial.print(baseSpeed);
+   Serial.print(F(" search=")); Serial.print(searchEnabled ? 1 : 0);
+   Serial.print(F(" smoothing=")); Serial.println(smoothError ? 1 : 0);
++  Serial.print(F(" white_line=")); Serial.print(white_line ? 1 : 0);
++  Serial.print(F(" lineThresh=")); Serial.println(lineThresh);
+   Serial.println(F("g starts in 3 s (s cancels) - k/i/d/b retune live"));
+   Serial.println(F("at the track: recalibrate with W under the target lighting"));
+ 

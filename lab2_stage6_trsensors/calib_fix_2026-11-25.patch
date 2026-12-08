@@ -1,0 +1,146 @@
+--- /tmp/lab2_baseline.ino	2026-11-25 23:38:14.106707600 +0100
++++ lab2_stage6_trsensors/lab2_stage6_trsensors.ino	2026-11-25 23:41:48.733904800 +0100
+@@ -206,6 +206,9 @@
+   }
+ }
+ 
++// Span gate + visible spans: a collapsed channel (span 0, e.g. the 24.11 bench
++// bug: 400-loop closed in ~0.3 s -> all 937/937) used to load silently and look
++// like "no line at all". Span < 150 = the strip never saw real contrast.
+ bool calibrationLooksValid() {
+   for (uint8_t i = 0; i < NUM_SENSORS; i++) {
+     if (trs.calibratedMax[i] <= trs.calibratedMin[i]) return false;
+@@ -214,6 +217,23 @@
+   return true;
+ }
+ 
++void printCalibrationSpans() {
++  Serial.print(F("SPAN 0..4: "));
++  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
++    Serial.print((int)trs.calibratedMax[i] - (int)trs.calibratedMin[i]);
++    if (i < NUM_SENSORS - 1) Serial.print(',');
++  }
++  Serial.println(calibrationLooksValid() ? F("  OK") : F("  INVALID - collapsed channel"));
++  // per-channel collapsed warning, moved here from the setup() EEPROM branch so
++  // all three calibration paths (boot calib, warmup, EEPROM load) report it
++  for (uint8_t i = 0; i < NUM_SENSORS; i++) {
++    if (trs.calibratedMin[i] >= trs.calibratedMax[i]) {
++      Serial.print(F("WARN ch")); Serial.print(i);
++      Serial.println(F(": min >= max - channel never saw contrast; recalibrate (W then E)"));
++    }
++  }
++}
++
+ // Stage 6: warmup calibration at the track. Lighting differs across the room and the
+ // battery sags during a session - recalibrate ON SITE right before the demo runs.
+ // Allowed to block 10 s: the robot is stationary, wheels off, rotated by hand.
+@@ -226,6 +246,7 @@
+   printValues("MIN 0..4: ", trs.calibratedMin);
+   printValues("MAX 0..4: ", trs.calibratedMax);
+   Serial.println(F("polarity check: MIN range = dark end (the line), MAX = bright end (background)"));
++  printCalibrationSpans();       // gate visibility: catch a collapsed window right away
+   lastTick = millis();   // no catch-up tick burst after the 10 s block
+   prevTickMs = 0;        // skip one dt sample
+ }
+@@ -278,6 +299,7 @@
+   if (kiS < 0.0f || kiS > 5.0f) return false;
+   if (kdS < 0.0f || kdS > 50.0f) return false;
+   if (baseS < 0 || baseS > 255) return false;
++  if (baseS < PWM_MIN) baseS = PWM_MIN;   // a stored 50 must never come back (clamp trap fix)
+ 
+   // commit only after verification
+   whiteLine = wl;                     // v5 byte 1 = polarity (0 = dark line)
+@@ -408,6 +430,21 @@
+ // wheel at exactly 0 (true stop), never reverse. Search spin intentionally
+ // bypasses this clamp (its own path, see applySearchMovement).
+ void applyCorrection(int uIn) {
++  // baseSpeed clamp replaces the old hard-stop guard: a base below PWM_MIN
++  // (e.g. a stored 50) used to silently kill EVERY drive tick via motorsStop().
++  // One-shot warning; clamped so the tick still drives (inner wheel floors at 0
++  // anyway thanks to the +-baseSpeed clamp below). Before the dry-run branch and
++  // before L/R are built, so the clamp is visible in DRY traces too.
++  static bool baseClampWarned = false;
++  if (baseSpeed < PWM_MIN) {
++    baseSpeed = PWM_MIN;
++    if (!baseClampWarned) {
++      Serial.print(F("WARN baseSpeed raised to PWM_MIN="));
++      Serial.println(PWM_MIN);
++      baseClampWarned = true;
++    }
++  }
++
+   int u = -uIn;                       // the ONE sign flip (requirement 3)
+   if (u >  baseSpeed) u =  baseSpeed; // inner wheel stops, never reverses
+   if (u < -baseSpeed) u = -baseSpeed;
+@@ -419,12 +456,6 @@
+   if (rightSpeed >  PWM_MAX) rightSpeed =  PWM_MAX;
+   if (rightSpeed < -PWM_MAX) rightSpeed = -PWM_MAX;
+ 
+-  if (baseSpeed < PWM_MIN) {
+-    motorsStop();
+-    if (trace) Serial.println(F("GUARD baseSpeed < pwmMin, motors held"));
+-    return;
+-  }
+-
+   if (!driving || dryRun) {
+     if (trace) {
+       Serial.print(F("DRY u=")); Serial.print(u);
+@@ -885,9 +916,18 @@
+     case 'i':
+       ki = atof(arg); Serial.print(F("ki=")); Serial.println(ki, 4);
+       break;
+-    case 'b':
+-      baseSpeed = atoi(arg); Serial.print(F("baseSpeed=")); Serial.println(baseSpeed);
++    case 'b': {
++      // clamp into [PWM_MIN, PWM_MAX]: a base below the dead band used to hit the
++      // applyCorrection() hard-stop guard (every drive tick silently killed)
++      int requested = atoi(arg);
++      baseSpeed = requested;
++      if (baseSpeed < PWM_MIN) baseSpeed = PWM_MIN;
++      if (baseSpeed > PWM_MAX) baseSpeed = PWM_MAX;
++      Serial.print(F("baseSpeed="));
++      Serial.println(baseSpeed);
++      if (baseSpeed != requested) Serial.println(F("note: requested value outside PWM_MIN..PWM_MAX - clamped"));
+       break;
++    }
+     case 'l':
+       iLimit = atof(arg); Serial.print(F("iLimit=")); Serial.println(iLimit, 1);
+       break;
+@@ -1038,7 +1078,14 @@
+       warmupCalibrate();
+       break;
+     case 'E':
+-      // explicit save only - EEPROM has ~100k write cycles, never auto-save
++      // explicit save only - EEPROM has ~100k write cycles, never auto-save.
++      // Gate: a collapsed calibration (span 0) must not be persisted - it would
++      // look like "no line at all" after every boot until X clears it.
++      if (!calibrationLooksValid()) {
++        Serial.println(F("REFUSED - calibration invalid, run W and check SPAN"));
++        printCalibrationSpans();
++        break;
++      }
+       calibrationSaveToEEPROM();
+       Serial.println(F("CALIB SAVED TO EEPROM"));
+       break;
+@@ -1127,12 +1174,7 @@
+     printValues("MAX 0..4: ", trs.calibratedMax);
+     Serial.print(F("white_line=")); Serial.print(whiteLine ? 1 : 0);
+     Serial.println(F(" (0 = dark line, from the bench measurement; 'w' flips)"));
+-    for (int i = 0; i < NUM_SENSORS; i++) {   // A2: collapsed-calibration warning
+-      if (trs.calibratedMin[i] >= trs.calibratedMax[i]) {
+-        Serial.print(F("WARN ch")); Serial.print(i);
+-        Serial.println(F(": min >= max - channel never saw contrast; recalibrate (W then E)"));
+-      }
+-    }
++    printCalibrationSpans();    // spans + per-channel WARN on every load path
+   } else {
+     Serial.println(F("EEPROM: no saved calibration (run W, then E to save)"));
+     Serial.println(F("CALIBRATING... rotate the robot so the strip crosses the line"));
+@@ -1145,6 +1187,7 @@
+     Serial.print(F("white_line=")); Serial.print(whiteLine ? 1 : 0);
+     Serial.println(F(" (0 = dark line, measured 09-11: line LOW ~170-350, background HIGH ~700-900)"));
+     Serial.println(F("polarity check: MIN range = dark end (the line), MAX = bright end (background); re-check with p"));
++    printCalibrationSpans();    // gate visibility on the boot calibration path too
+   }
+ 
+   Serial.print(F("state=FOLLOWING searchEnabled=")); Serial.println(searchEnabled ? 1 : 0);

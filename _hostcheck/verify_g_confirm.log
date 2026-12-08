@@ -1,0 +1,29 @@
+# verify_g_confirm.log — g dead-man's switch confirmation fix (2026-11-09)
+
+Change scope (only the case 'g' block, lines 568-591):
+  1. '\r' '\n' ' ' -> continue (ignored, not a wrong answer; was: any non-y char = instant ABORTED via break)
+  2. 'y' or 'Y' accepted
+  3. window 2000 ms -> 5000 ms (prompt text updated 2 s -> 5 s)
+PID / state machine / EEPROM / calibration code untouched. Other commands untouched.
+
+COMPILE (arduino-cli arduino:avr:uno --warnings more):
+  errors 0, warnings 0
+  Sketch uses 16564 bytes (51%) of program storage space. Maximum is 32256 bytes.
+  Global variables use 1518 bytes (74%) of dynamic memory, leaving 530 bytes for local variables. Maximum is 2048 bytes.
+  (vs pre-g-fix build 16550 B: +14 B flash = new compare chars + F() string edit; RAM identical 1518 B / 74%)
+
+OTHER COMMANDS RE-VERIFIED (grep + code read, same dispatcher switch):
+  r raw one-shot / c cal / p pos / d dry-run-toggle+d<val>=kd / s stop / k i b l gains /
+  m smoothing / t trace / R record-toggle / D dump / z pidReset / w white_line /
+  S search-enable / Q state / F force-search / a T n search params / x crossing /
+  C config / W warmup / E L X eeprom-cal / h help — all present, all unmodified.
+
+LOGIC DESK-CHECK of the new wait loop ([SIM] until school hardware run):
+  Serial Monitor "Newline" (y\r\n): y accepted, CR/LF ignored -> DRIVING
+  Serial Monitor "No line ending": bare y -> DRIVING
+  Serial Monitor CR only, then y in next handleLine: CR ignored, loop keeps waiting, y -> DRIVING
+  'n' (true wrong answer): break -> ABORTED (unchanged semantics)
+  5 s silence: ABORTED
+One residual note: the confirm loop still blocks the control loop up to 5 s while
+armed (pre-existing behaviour, robot stationary, motors held) — kept per "do not
+change anything else".

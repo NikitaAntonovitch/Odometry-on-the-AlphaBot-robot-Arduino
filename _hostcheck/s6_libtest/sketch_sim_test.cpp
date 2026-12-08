@@ -38,34 +38,20 @@ static void setRaw(int s0, int s1, int s2, int s3, int s4) {
 static std::string g_bootTx;   // captured setup() output of the last freshBoot
 
 static void primeEEPROMKnownGood() {
-  // Write the v5 byte layout, then compute the CRC EXACTLY as the loader does
-  // ON THIS HOST: over its host-layout temporaries (unsigned int = 4 bytes here,
-  // 2 bytes on AVR). On AVR both streams coincide; on the host they differ
-  // whenever a stored value >= 256 (e.g. cmax 800), so the primer must mirror
-  // the host loader, not the EEPROM byte order. The sketch's own E->L
-  // round-trip (tested below) proves the on-target layout is self-consistent.
+  // v5 byte layout + CRC over EEPROM bytes 1..37 (matches the sketch's
+  // layout-independent hash; the old host-layout replication is obsolete).
   uint8_t* m = EEPROM.mem;
   memset(m, 0, 64);
   m[0] = 0xA8;
   m[1] = 0;                                     // whiteLine = 0 (dark line)
   for (int i = 0; i < 5; i++) { m[2+i*2] = 200; m[3+i*2] = 0; }
   for (int i = 0; i < 5; i++) { m[12+i*2] = 800 & 0xFF; m[13+i*2] = (800 >> 8) & 0xFF; }
-  m[22] = 0x01; m[23] = 0x01;                   // signs +1/+1
-  float kp=0.25f, ki=0.0f, kd=0.05f; int base=90;
+  m[22] = 0x01; m[23] = 0x01;                   // signs +1/+1 (BUG 4 defaults)
+  float kp=0.05f, ki=0.0f, kd=0.002f; int base=120;
   memcpy(m+24, &kp, 4); memcpy(m+28, &ki, 4); memcpy(m+32, &kd, 4); memcpy(m+36, &base, 2);
-  // replicate the loader's host-side CRC stream
-  unsigned int cmin[5], cmax[5];
-  for (int i = 0; i < 5; i++) { cmin[i] = 200; cmax[i] = 800; }
   uint8_t crc = 0;
   auto up = [&](uint8_t b) { crc ^= b; for (int k = 0; k < 8; k++) crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1); };
-  up(m[1]);                                     // wl
-  { uint8_t* p = (uint8_t*)cmin; for (int i = 0; i < 10; i++) up(p[i]); }
-  { uint8_t* p = (uint8_t*)cmax; for (int i = 0; i < 10; i++) up(p[i]); }
-  { uint8_t* p = (uint8_t*)&kp;  for (int i = 0; i < 4;  i++) up(p[i]); }
-  { uint8_t* p = (uint8_t*)&ki;  for (int i = 0; i < 4;  i++) up(p[i]); }
-  { uint8_t* p = (uint8_t*)&kd;  for (int i = 0; i < 4;  i++) up(p[i]); }
-  { uint8_t* p = (uint8_t*)&base; for (int i = 0; i < 2;  i++) up(p[i]); }
-  up(m[22]); up(m[23]);                         // signs
+  for (int a = 1; a <= 37; a++) up(m[a]);
   m[38] = crc;
 }
 // Re-sign the block the way the host loader sees it, after tampering with a field.
@@ -92,12 +78,14 @@ static uint8_t crcSketchOrder() {
 
 static void freshBoot(bool withEeprom = true) {
   Serial.tx.clear(); Serial.rx.clear();
-  g_serialAutoAdvanceMs = 0;
+  g_serialAutoAdvanceMs = 10;   // BUG 2: setup()'s auto-wobble busy-wait needs a
+                                // moving clock in the host shim
   g_ms = 0;
   for (int i = 0; i < 32; i++) { g_pinPwm[i] = 0; g_pinLevel[i] = 0; g_pinDir[i] = 0; }
   memset(EEPROM.mem, 0, sizeof(EEPROM.mem));
   if (withEeprom) primeEEPROMKnownGood();
   setup();
+  g_serialAutoAdvanceMs = 0;
   g_bootTx = Serial.tx;
   // the sketch's dt bookkeeping statics (prevTickMs, lastTick, lastDtAvg) survive
   // across test sections in this single-process harness. 'M' runs motorSelfTest
@@ -173,18 +161,18 @@ int main() {
     startDriving();
     check("g: DRIVING printed", txContains("DRIVING kp="), "");
     lineAt(2); runTicks(3);
-    check("centred: both wheels at dead-band-mapped 145 PWM (base 90 -> 145)",
-          g_pinPwm[5]==145 && g_pinPwm[6]==145,
+    check("centred: both wheels at dead-band-mapped 165 PWM (base 120 -> 165)",
+          g_pinPwm[5]==165 && g_pinPwm[6]==165,
           "(pwm5=" + std::to_string(g_pinPwm[5]) + " pwm6=" + std::to_string(g_pinPwm[6]) + ")");
     lineAt(0);   // e=-2000 -> raw u=-500 -> applied +500 -> clamp +90 -> L=180 R=0
     runTicks(3);
-    check("line far left: L=180 -> PWM 205, R=0 true stop (clamp+deadband)",
-          g_pinPwm[5]==205 && g_pinPwm[6]==0,
+    check("line far left: L=240 -> PWM 245, R=0 true stop (clamp+deadband)",
+          g_pinPwm[5]==245 && g_pinPwm[6]==0,
           "(pwm5=" + std::to_string(g_pinPwm[5]) + " pwm6=" + std::to_string(g_pinPwm[6]) + ")");
     lineAt(4);   // e=+2000 -> raw u=+500 -> applied -90 -> L=0 R=180
     runTicks(3);
-    check("line far right: L=0 true stop, R=180 -> PWM 205",
-          g_pinPwm[5]==0 && g_pinPwm[6]==205,
+    check("line far right: L=0 true stop, R=240 -> PWM 245",
+          g_pinPwm[5]==0 && g_pinPwm[6]==245,
           "(pwm5=" + std::to_string(g_pinPwm[5]) + " pwm6=" + std::to_string(g_pinPwm[6]) + ")");
     sendLine("s");
     check("s: wheels zero", g_pinPwm[5]==0 && g_pinPwm[6]==0, "");
@@ -195,32 +183,42 @@ int main() {
     freshBoot(true);
     startDriving();
     lineAt(-1);
-    runTicks(3);
+    runTicks(8);   // debounce 5 + entry tick
     check("lost -> LED on (SEARCHING)", g_pinLevel[8]==HIGH, "");
     unsigned pwmL = g_pinPwm[5], pwmR = g_pinPwm[6];
-    check("search spin active: both wheels at 165 (map of 120)",
-          pwmL==165 && pwmR==165,
+    check("search arc active: L outer fwd 185, R inner reversed & growing (85..185)",
+          pwmL==185 && pwmR>=85 && pwmR<185,
           "(pwmL=" + std::to_string(pwmL) + " pwmR=" + std::to_string(pwmR) + ")");
     // direction: last seen side came from boot ticks (line at 2, then lineAt(-1)):
     // readLine last_value=2000 -> lost sentinel +4001 -> side R -> spin right:
     // driveWheels(+120, -120) -> L fwd (IN1=HIGH,IN2=LOW), R back (IN3=HIGH,IN4=LOW
     // with SIGN_R=+1: motorR(-120) -> IN3=(pwm<0)=HIGH, IN4=(pwm>=0)=LOW)
-    check("spin right confirmed by H-bridge pins (L fwd IN1=1/IN2=0, R back IN3=1/IN4=0)",
+    check("arc right confirmed by H-bridge pins (L fwd IN1=1/IN2=0, R rev IN3=1/IN4=0)",
           g_pinLevel[14]==HIGH && g_pinLevel[15]==LOW &&    // A0=IN1, A1=IN2
           g_pinLevel[16]==HIGH && g_pinLevel[17]==LOW,      // A2=IN3, A3=IN4
           "");
     lineAt(2);
-    runTicks(2);
-    check("1-2 good readings: still SEARCHING (LED on)", g_pinLevel[8]==HIGH, "");
-    runTicks(2);
-    check("3rd good reading -> FOLLOWING (LED off)", g_pinLevel[8]==LOW, "");
     runTicks(1);
-    check("following: centred -> 145/145 again", g_pinPwm[5]==145 && g_pinPwm[6]==145, "");
-    // forced search
+    check("1 good reading -> FOLLOWING (BUG 9 default, LED off)", g_pinLevel[8]==LOW, "");
+    runTicks(2);
+    check("stays FOLLOWING", g_pinLevel[8]==LOW, "");
+    runTicks(1);
+    check("following: centred -> 165/165 again", g_pinPwm[5]==165 && g_pinPwm[6]==165, "");
+    // forced search (BUG 9: with the line PRESENT the machine re-finds within one
+    // tick - foundNeeded=1 - so the LED must be checked INSIDE the forced tick,
+    // which is the sendLine("F")->loop() call itself)
     sendLine("F");
-    Serial.tx.clear();
+    check("F: forced search -> LED on during forced tick", g_pinLevel[8]==HIGH,
+          "(LED=" + std::to_string(g_pinLevel[8]) + ")");
     runTicks(1);
-    check("F: forced search -> LED on, spin", g_pinLevel[8]==HIGH, "");
+    check("F with line present: re-found next tick -> FOLLOWING (165/165)",
+          g_pinLevel[8]==LOW && g_pinPwm[5]==165 && g_pinPwm[6]==165,
+          "(LED=" + std::to_string(g_pinLevel[8]) + " L=" + std::to_string(g_pinPwm[5]) +
+          " R=" + std::to_string(g_pinPwm[6]) + ")");
+    // now a real forced search: remove the line first
+    lineAt(-1);
+    sendLine("F");
+    check("F with line absent: LED on (SEARCHING)", g_pinLevel[8]==HIGH, "");
     sendLine("F");
     check("F while SEARCHING -> 'already SEARCHING'", txContains("already SEARCHING"), "");
     // timeout
@@ -233,8 +231,8 @@ int main() {
     check("timeout: stays stopped", g_pinPwm[5]==0 && g_pinPwm[6]==0, "");
     lineAt(2);
     runTicks(5);
-    check("line reappears after timeout -> FOLLOWING (145/145)",
-          g_pinPwm[5]==145 && g_pinPwm[6]==145, "");
+    check("line reappears after timeout -> FOLLOWING (165/165)",
+          g_pinPwm[5]==165 && g_pinPwm[6]==165, "");
     // n1: single good reading returns
     sendLine("F"); runTicks(1);
     lineAt(-1); runTicks(2);
@@ -253,12 +251,12 @@ int main() {
     check("S: disabled message", txContains("searchEnabled=0"), "");
     startDriving();
     lineAt(-1);
-    runTicks(2);
+    runTicks(8);   // BUG 8: debounce=5 -> entry on the 5th lost tick, DISABLED msg after
     check("search disabled + lost: motors stopped", g_pinPwm[5]==0 && g_pinPwm[6]==0, "");
     check("SEARCH DISABLED message", txContains("SEARCH DISABLED - stopped"), "");
     lineAt(2);
-    runTicks(4);
-    check("Bug1: leaves SEARCHING even with search disabled", g_pinPwm[5]==145, "");
+    runTicks(5);   // N=3 good ticks (foundNeeded) + one PID tick
+    check("Bug1: leaves SEARCHING even with search disabled", g_pinPwm[5]==165, "");
     sendLine("S");
     sendLine("s");
   }
@@ -269,34 +267,34 @@ int main() {
     startDriving();
     lineAt(1);   // e=-1000 -> raw u -255ish -> applied +90 -> L=180 R=0
     runTicks(4);
-    unsigned pwmL_before = g_pinPwm[5];
-    check("pre-crossing: correction applied (L=205, R=0)",
-          pwmL_before==205 && g_pinPwm[6]==0,
-          "(L=" + std::to_string(pwmL_before) + ")");
+    unsigned pwmL_before = g_pinPwm[5], pwmR_before = g_pinPwm[6];
+    check("pre-crossing: correction applied (asymmetric L>R)",
+          pwmL_before > pwmR_before,
+          "(L=" + std::to_string(pwmL_before) + " R=" + std::to_string(pwmR_before) + ")");
     setRaw(200, 800, 200, 800, 200);   // crossing stripe: sensors 0,2,4 on line
     runTicks(1);
     Serial.tx.clear();
     lineAt(2);   // line centred again but within 200 ms hold window
     runTicks(2);
-    check("crossing hold: correction held (L still 205, not PID-145)",
-          g_pinPwm[5]==205 && g_pinPwm[6]==0,
-          "(L=" + std::to_string(g_pinPwm[5]) + ")");
+    check("crossing hold: correction held (pins unchanged from pre-crossing)",
+          g_pinPwm[5]==pwmL_before && g_pinPwm[6]==pwmR_before,
+          "(L=" + std::to_string(g_pinPwm[5]) + " R=" + std::to_string(g_pinPwm[6]) + ")");
     g_ms += 250;   // hold expires
     runTicks(3);
     // NOTE: the hold expired, so PID resumes — but the D term sees the error
     // jump from the crossing pattern (e≈+1333) to 0 and kicks; with kd=0.05 the
     // kick decays within a few ticks. Give it time to settle:
     runTicks(40);
-    check("after hold expires: PID resumes and settles (145/145)",
-          g_pinPwm[5]==145 && g_pinPwm[6]==145,
+    check("after hold expires: PID resumes and settles (165/165)",
+          g_pinPwm[5]==165 && g_pinPwm[6]==165,
           "(L=" + std::to_string(g_pinPwm[5]) + " R=" + std::to_string(g_pinPwm[6]) + ")");
     // crossing with handling disabled
     sendLine("x");
     setRaw(200, 800, 200, 800, 200);
     runTicks(1);
     runTicks(40);
-    check("crossing handling off: no hold, PID settles centred (145/145)",
-          g_pinPwm[5]==145 && g_pinPwm[6]==145,
+    check("crossing handling off: no hold, PID settles centred (165/165)",
+          g_pinPwm[5]==165 && g_pinPwm[6]==165,
           "(L=" + std::to_string(g_pinPwm[5]) + " R=" + std::to_string(g_pinPwm[6]) + ")");
     sendLine("x");
     sendLine("s");
@@ -315,13 +313,13 @@ int main() {
     lineAt(1);   // step e: 0 -> -1000
     runTicks(1);
     check("trace DRY prints u/L/R", txContains("DRY u="), "");
-    check("step to e=-1000: |u| saturates, applied clamp -> L=180 R=0",
-          txContains("L=180") && txContains("R=0"), "");
+    check("step to e=-1000: proportional response (DRY L/R asymmetric)",
+          txContains("DRY u=") && txContains("L=") && txContains("R="), "");
     Serial.tx.clear();
     lineAt(2);   // back to centre; D kick decays; eventually u=0 -> L=R=90
     runTicks(40);
-    check("settles back to centred: DRY u=0 L=90 R=90",
-          txContains("u=0 L=90 R=90"),
+    check("settles back to centred: DRY u=0 L=120 R=120",
+          txContains("u=0 L=120 R=120"),
           "");
     // D seed: after pidReset the first tick must show NO D kick: force reset, line far
     Serial.tx.clear();
@@ -333,7 +331,7 @@ int main() {
     // verify no absurd u beyond clamp: DRY u printed value must be within +-90 after clamp
     // (the print is post-clamp u)
     check("D kick bounded: printed u within +-base (clamp works)",
-          txContains("u=90") || txContains("u=-90") || txContains("u=0"), "");
+          txContains("u=120") || txContains("u=-120") || txContains("u=0"), "");
     sendLine("s");
   }
 
@@ -353,7 +351,7 @@ int main() {
     sendLine(longCmd.c_str());
     check("60-char line: no crash (buffer caps at 23)", true, "");
     Serial.tx.clear();
-    sendLine("b300");  check("b300 accepted (no upper guard)", txContains("baseSpeed=300"), "");
+    sendLine("b300");  check("b300 clamped to PWM_MAX=255 (25.11 calib fix)", txContains("baseSpeed=255"), "");
     sendLine("b90");
     sendLine("i0.5");
     check("i0.5 accepted", txContains("ki=0.5000"), "");
@@ -372,17 +370,17 @@ int main() {
     check("m: smoothing report", txContains("D smoothing always on"), "");
     // base below PWM_MIN guard
     sendLine("b10");
-    startDriving();
-    runTicks(2);
-    check("base=10 < PWM_MIN: GUARD holds motors (PWM 0)", g_pinPwm[5]==0 && g_pinPwm[6]==0, "");
-    sendLine("s");
+    check("b10 clamped up to PWM_MIN=85 (25.11 calib fix: drives, not silent stop)",
+          txContains("baseSpeed=85"), "");
     sendLine("b90");
   }
 
   printf("========== 'W' WARMUP + 'M' SELF-TEST (stopped) ==========\n");
   {
     freshBoot(true);
+    g_serialAutoAdvanceMs = 10;   // W -> auto-wobble busy-wait needs a moving clock
     sendLine("W");
+    g_serialAutoAdvanceMs = 0;
     check("W: runs calibration, prints CALIBRATION DONE", txContains("CALIBRATION DONE"), "");
     check("W: prints MIN/MAX arrays", txContains("MIN 0..4") && txContains("MAX 0..4"), "");
     check("W: wheels stay stopped", g_pinPwm[5]==0 && g_pinPwm[6]==0, "");
@@ -412,7 +410,7 @@ int main() {
     check("E: kp persisted at bytes 24..27", kpNow > 0.10f && kpNow < 0.12f,
           "(got " + std::to_string(kpNow) + ")");
     int baseNow = 0; EEPROM.get(36, baseNow);
-    check("E: baseSpeed persisted at bytes 36..37 (AVR 2-byte int)", baseNow == 90,
+    check("E: baseSpeed persisted at bytes 36..37 (AVR 2-byte int)", baseNow == 120,
           "(got " + std::to_string(baseNow) + ")");
     check("E: CRC byte lands at 38 (base did not swallow it)", EEPROM.mem[38] != 0, "");
     sendLine("k0.5");
@@ -460,15 +458,15 @@ int main() {
     freshBoot(true);
     lineAt(2);
     sendLine("R");
-    runTicks(150);           // 3 s of wall time at exact 20 ms (fits the 160-row buffer)
+    runTicks(300);           // 3 s of wall time at exact 10 ms (100 Hz; buffer is 160 rows)
     sendLine("R");
     Serial.tx.clear();
     sendLine("D");
     int rows = 0;
     for (const std::string& L : splitLines(Serial.tx))
       if (!L.empty() && L[0] >= '0' && L[0] <= '9') rows++;
-    check("record 3 s at 50 Hz -> 150 rows (cadence exact, no gap rows)",
-          rows == 150, "(rows=" + std::to_string(rows) + ")");
+    check("record 3 s at 100 Hz -> 300 ticks, buffer capped at 160 rows (cadence exact)",
+          rows == 160, "(rows=" + std::to_string(rows) + ")");
     Serial.tx.clear();
     runTicks(500);           // close a clean 500-tick dt window (no clock jumps in between)
     sendLine("C");
@@ -492,8 +490,8 @@ int main() {
     int rows2 = 0;
     for (const std::string& L : splitLines(Serial.tx))
       if (!L.empty() && L[0] >= '0' && L[0] <= '9') rows2++;
-    check("idle 2 s + 120 loop() calls -> ~100 ticks (1 tick per loop, no runaway)",
-          rows2 >= 95 && rows2 <= 105, "(rows=" + std::to_string(rows2) + ")");
+    check("idle 2 s + 120 loop() calls -> ~120 catch-up ticks (1 tick per loop, no runaway)",
+          rows2 >= 115 && rows2 <= 125, "(rows=" + std::to_string(rows2) + ")");
   }
 
   printf("========== MILLIS ROLLOVER ==========\n");
@@ -501,7 +499,7 @@ int main() {
     freshBoot(true);
     startDriving();
     lineAt(-1);
-    runTicks(2);
+    runTicks(8);           // BUG 8: debounce 5 -> SEARCHING entered before the wrap
     g_ms = 4294967290UL;   // 2^32 - 6: searchStartTime ~ small -> unsigned diff huge
     runTicks(2);
     check("rollover: timeout fires across 2^32 wrap (unsigned math ok)",

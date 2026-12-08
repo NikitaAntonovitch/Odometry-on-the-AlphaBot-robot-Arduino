@@ -1,0 +1,34 @@
+# verify_defaults_v2.log — defaults kp=0.25 kd=0.3 smoothError=true + banner fix (2026-11-09)
+
+STALENESS CHECK FIRST: reported boot "kp=0.000 kd=1.000 base=0" matches NO source
+version ever on disk (pre-bake had kp=0/kd=0/base=0; post-bake kp=0.3/kd=1.0/base=90).
+File was NOT reverted by the countdown change (full-file diff then = 8 hunks, all
+accounted). Most likely the robot ran a stale uploaded hex -> re-upload needed.
+
+EDITS (2 patch operations, nothing else):
+  line 90: kp 0.3f  -> 0.25f
+  line 92: kd 1.0f  -> 0.3f
+  line 95: smoothError false -> true
+  (ki 0.0f, baseSpeed 90, searchEnabled true already correct - untouched)
+  setup() banner: "all gains 0, base 0 - set k/i/d/b, S enables search, g+y drives"
+    -> prints live values: "defaults: kp=0.250 kd=0.300 base=90 search=1 smoothing=1"
+       + "g starts in 3 s (s cancels) - k/i/d/b retune live"
+
+COMPILE (arduino-cli arduino:avr:uno --warnings more):
+  errors 0, warnings 0
+  Sketch uses 16724 bytes (51%) of program storage space. Maximum is 32256 bytes.
+  Global variables use 1517 bytes (74%) of dynamic memory, leaving 531 bytes for local variables. Maximum is 2048 bytes.
+  RAM 1517 B (74%) - smoothError init 1 B change, net 0 in the byte count.
+
+FULL-FILE DIFF vs s6_defaults_check copy = 10 hunks:
+  4 tunables (80/90/92/95) + 4 g-countdown (569-584) + banner (820->827) + unchanged-case check
+All 31 command cases intact (r c p d s k i b l m t R D z w S Q F a T n x C W E L X h).
+
+EXPECTED BOOT CONFIG (desk-derived; [HARDWARE-PENDING] until school run):
+  CONFIG kp=0.250 ki=0.0000 kd=0.300 base=90 iLimit=1000.0 smoothError=1
+    search: enabled=1 spin=120 timeoutMs=3000 foundNeeded=3
+
+SCHOOL-DOCS IMPACT: school_starting_point.md / stage3_start.md recommend
+kp=0.3 ki=0 kd=1 b=90 smoothing=false; the sketch defaults are now a DIFFERENT
+tuned set (kp=0.25 kd=0.3 smoothing=ON). At school send k0.3 d1 m to match the
+doc values, or treat 0.25/0.3/smooth as the new baseline to try first.
