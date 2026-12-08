@@ -66,6 +66,15 @@ statistics, phase-3 error separation).
 controller logic compiled for the desktop with a simulated robot plant,
 regression suites and verification logs.
 
+## LAB2 — FINAL WORKING CODE
+
+The final LAB2 line-follower is **`alphabot_pid_follower/`** —
+`alphabot_pid_follower.ino` there is the sketch that runs the robot
+(self-contained: auto-calibrates and drives after reset, no serial
+commands needed). See `alphabot_pid_follower/README.md` and
+`alphabot_pid_follower/CONCLUSION.md`. The `lab2_stage*` folders are
+development/testing history only and are superseded by it.
+
 ## Open items
 
 - tape measurements of final position vs B (visual confirmation recorded
